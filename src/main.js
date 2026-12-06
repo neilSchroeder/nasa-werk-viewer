@@ -5,7 +5,7 @@ import L from 'leaflet';
 import proj4 from 'proj4';
 import { createIcons, Menu, Mountain, Crop, SquareDashed, Download, RefreshCw, X, CodeXml, ExternalLink, Crosshair } from 'lucide';
 import { interpolateViridis, interpolateMagma, interpolateYlGn, interpolateRdBu, interpolateRainbow, interpolateTurbo } from 'd3-scale-chromatic';
-import { AREAS, BASE_URL, exportPreview, LAYERS, validateBounds } from './raster.js';
+import { AREAS, BASE_URL, exportPreview, LAYERS, NATIVE_EXPORT_PIXELS, NATIVE_EXPORT_TILES, validateBounds } from './raster.js';
 
 const byId = (id) => document.getElementById(id);
 globalThis.L = L;
@@ -46,10 +46,10 @@ document.querySelector('#app').innerHTML = `
         <div class="map-actions"><button id="draw-area" class="icon-button" title="Draw area" aria-label="Draw area" aria-pressed="false"><i data-lucide="square-dashed"></i></button>
           <button id="load" class="text-button primary" title="Read raster for the visible map extent"><i data-lucide="crop"></i><span>Load extent</span></button>
           <button id="reset" class="icon-button" title="Reset to selected area" aria-label="Reset to selected area"><i data-lucide="refresh-cw"></i></button>
-          <button id="download" class="icon-button" title="Download resampled preview GeoTIFF" aria-label="Download resampled preview GeoTIFF" disabled><i data-lucide="download"></i></button>
+          <button id="download" class="icon-button" title="Download raster" aria-label="Download raster" aria-haspopup="dialog" disabled><i data-lucide="download"></i></button>
         </div>
       </div>
-      <div class="map-surface"><div id="map" aria-label="California lidar map"></div><div id="status-box" class="status-box"><span class="status-dot"></span><span id="status" role="status" aria-live="polite">Opening source</span><button id="cancel" class="icon-button" title="Cancel read" aria-label="Cancel read" hidden><i data-lucide="x"></i></button></div><div id="error" class="error-box" role="alert" hidden></div></div>
+      <div class="map-surface"><div id="map" aria-label="California lidar map"></div><div id="status-box" class="status-box"><span class="status-dot"></span><span id="status" role="status" aria-live="polite">Opening source</span><a id="native-file" hidden>Save file</a><button id="cancel" class="icon-button" title="Cancel read" aria-label="Cancel read" hidden><i data-lucide="x"></i></button></div><div id="error" class="error-box" role="alert" hidden></div></div>
       <div class="data-footer">
         <div class="legend"><div class="legend-heading"><strong id="legend-label">Height (m)</strong><span id="sampling">Native 30 m samples</span></div><div id="color-bar"></div><div id="ticks"></div></div>
         <div class="metrics"><div><span>Finite pixels</span><strong id="coverage">--</strong></div><div><span>Preview median</span><strong id="median">--</strong></div><div><span>Preview size</span><strong id="dimensions">--</strong></div></div>
@@ -58,6 +58,13 @@ document.querySelector('#app').innerHTML = `
     </main>
   </div>
   <dialog id="custom-dialog"><form id="custom-form"><h2>Geographic bounds</h2><div class="bounds-grid">${[['west', 'West longitude', -122.30], ['south', 'South latitude', 37.00], ['east', 'East longitude', -121.85], ['north', 'North latitude', 37.35]].map(([id, label, value]) => `<div><label for="${id}">${label}</label><input id="${id}" name="${id}" type="number" step="any" value="${value}" required></div>`).join('')}</div><p id="bounds-error" role="alert"></p><div class="dialog-actions"><button id="custom-cancel" type="button" class="text-button">Cancel</button><button class="text-button primary" type="submit">Load area</button></div></form></dialog>
+  <dialog id="download-dialog" aria-labelledby="download-title"><form method="dialog">
+    <h2 id="download-title">Download raster</h2>
+    <p><strong>Native 30 m GeoTIFF:</strong> Source pixels in EPSG:3310 for the selected area. Includes acquisition year when available.</p>
+    <p>For larger areas, draw a smaller rectangle. The limit is ${NATIVE_EXPORT_PIXELS.toLocaleString('en-US')} pixels and ${NATIVE_EXPORT_TILES} source tiles per raster.</p>
+    <p><strong>Resampled preview:</strong> Display pixels in EPSG:3857. Not a native extract.</p>
+    <div class="dialog-actions"><button class="text-button" value="cancel" autofocus>Cancel</button><button id="download-preview" class="text-button" value="preview">Resampled preview</button><button class="text-button primary" value="native">Native 30 m</button></div>
+  </form></dialog>
 `;
 createIcons({ icons: { Menu, Mountain, Crop, SquareDashed, Download, RefreshCw, X, CodeXml, ExternalLink, Crosshair } });
 
@@ -87,12 +94,18 @@ function sidebar(open) {
   setTimeout(() => map.invalidateSize(), 180);
 }
 function setBusy(busy, message = '') {
+  const nativeFile = byId('native-file');
+  if (busy && !nativeFile.hidden) {
+    URL.revokeObjectURL(nativeFile.href);
+    nativeFile.removeAttribute('href');
+    nativeFile.hidden = true;
+  }
   byId('status-box').classList.toggle('loading', busy);
   byId('status').textContent = message;
   byId('cancel').hidden = !busy;
   byId('load').disabled = busy;
   byId('draw-area').disabled = busy;
-  byId('download').disabled = busy || !currentPreview;
+  byId('download').disabled = busy;
 }
 function clearRaster() {
   overlay?.remove(); overlay = null;
@@ -168,6 +181,11 @@ worker.onmessage = ({ data }) => {
   if (data.id !== requestId) return;
   if (data.type === 'progress') setBusy(true, data.message);
   if (data.type === 'result') { currentPreview = data.preview; repaint(); setBusy(false, 'Preview loaded'); }
+  if (data.type === 'download') {
+    prepareDownload(byId('native-file'), data.download.bytes, data.download.filename);
+    byId('native-file').hidden = false;
+    setBusy(false, 'Native export ready');
+  }
   if (data.type === 'cancelled') setBusy(false, 'Read cancelled');
   if (data.type === 'error') { setBusy(false, 'Raster unavailable'); byId('error').textContent = data.message; byId('error').hidden = false; }
 };
@@ -219,20 +237,36 @@ byId('load').onclick = () => {
   loadBounds(selectedBounds);
 };
 byId('reset').onclick = () => loadBounds(AREAS[byId('area').value] || activeBounds, true);
-byId('cancel').onclick = () => { worker.postMessage({ type: 'cancel' }); setBusy(false, 'Cancelling read'); };
+byId('cancel').onclick = () => { requestId += 1; worker.postMessage({ type: 'cancel' }); setBusy(false, 'Read cancelled'); };
 byId('opacity').oninput = () => { byId('opacity-value').textContent = `${byId('opacity').value}%`; overlay?.setOpacity(Number(byId('opacity').value) / 100); };
 byId('stretch').onchange = () => { if (!byId('lock-scale').checked) lockedLimits = null; repaint(); };
 byId('lock-scale').onchange = () => { lockedLimits = null; repaint(); };
 byId('basemap').onchange = () => { if (byId('basemap').value === 'none') baseLayer.remove(); else baseLayer.addTo(map); };
-byId('download').onclick = async () => {
-  if (!currentPreview) return;
-  byId('download').disabled = true;
+function prepareDownload(link, bytes, filename) {
+  link.href = URL.createObjectURL(new Blob([bytes], { type: filename.endsWith('.zip') ? 'application/zip' : 'image/tiff' }));
+  link.download = filename;
+}
+const downloadDialog = byId('download-dialog');
+byId('download').onclick = () => {
+  byId('download-preview').disabled = !currentPreview;
+  downloadDialog.returnValue = '';
+  downloadDialog.showModal();
+};
+downloadDialog.onclose = async () => {
+  if (downloadDialog.returnValue === 'native') {
+    byId('error').hidden = true;
+    setBusy(true, 'Starting native export');
+    worker.postMessage({ type: 'export-native', id: ++requestId, request: { code: byId('product').value, bounds: activeBounds } });
+    return;
+  }
+  if (downloadDialog.returnValue !== 'preview' || !currentPreview) return;
+  const preview = currentPreview;
   try {
-    const url = URL.createObjectURL(new Blob([await exportPreview(currentPreview)], { type: 'image/tiff' }));
-    const link = document.createElement('a'); link.href = url; link.download = `werk_30m_${currentPreview.code}_resampled_preview.tif`; link.click();
-    setTimeout(() => URL.revokeObjectURL(url), 10000);
+    const link = document.createElement('a');
+    prepareDownload(link, await exportPreview(preview), `werk_30m_${preview.code}_resampled_preview.tif`);
+    link.click();
+    setTimeout(() => URL.revokeObjectURL(link.href), 10000);
   } catch (error) { byId('error').textContent = error.message; byId('error').hidden = false; }
-  finally { byId('download').disabled = !currentPreview; }
 };
 map.on('click', ({ latlng }) => {
   if (rectangleDraw.enabled() || !currentPreview) return;

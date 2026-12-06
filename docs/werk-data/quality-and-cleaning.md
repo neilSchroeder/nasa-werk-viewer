@@ -64,8 +64,12 @@ found to contain contaminated coarse values. It reads the corresponding
 DTM/DSM windows and verifies their CRS, dimensions, origin, and resolution
 before using them as a validity mask. If either companion read fails or the
 grids differ, the preview fails with an error rather than showing unvalidated
-CHM values. Other layers can use overviews. Downloads and displayed statistics
-remain resampled previews.
+CHM values. Other layers can use overviews for previews. Displayed statistics
+remain based on resampled pixels.
+
+The separate native export uses no overviews. It retains valid source values,
+including negative canopy heights, and normalizes missing values to the
+output nodata marker. It also applies the aligned DTM/DSM validity mask to CHM.
 
 This masks the confirmed false-zero case when one or both CHM inputs contain
 the known fill sentinel. It does not validate all CHM source quality or

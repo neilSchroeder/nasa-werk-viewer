@@ -86,11 +86,28 @@ in a Web Worker.
 
 ### Exports
 
-Downloads contain the displayed, nearest-neighbor-resampled Float32 values
-in EPSG:3857 with NaN nodata and JSON provenance in the TIFF description.
-They are **not native 30 m analysis exports**. Projection, source URL, units,
-and masking policy, including the CHM companion-source validity mask, are
-included. The original NASA rasters remain unchanged.
+Use **Download raster** to select an export:
+
+- **Native 30 m:** Draw a rectangle or select an area. The export uses a
+  rectangular window on the source EPSG:3310 grid. It snaps outward to pixel
+  edges and clips to the raster extent. It does not reproject or resample.
+  Each raster is limited to 1 million pixels and 16 source tiles. If the
+  request exceeds either limit, draw a smaller rectangle.
+  When the export is ready, select **Save file**.
+- **Resampled preview:** Download the displayed Float32 values in EPSG:3857
+  with NaN nodata. This is not a native analysis extract.
+
+Native exports retain the source data type and valid values, including signed
+values. They mark declared nodata and known terrain fill as missing. For
+CHM, they also mask cells where aligned DTM or DSM has missing values. Native
+exports do not apply the preview's negative-canopy filter.
+
+The native ZIP includes the product and, where their extents overlap, a
+separate acquisition-year GeoTIFF on its own native grid. Check both grids
+before combining them. Selecting the acquisition-year product downloads
+that GeoTIFF directly. Acquisition year records lidar provenance, not a
+time series. Both export modes embed source and processing metadata in the
+TIFF description.
 
 ## Python Original
 

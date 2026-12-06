@@ -1,4 +1,5 @@
 import { fromUrl, writeArrayBuffer } from 'geotiff';
+import { zipSync } from 'fflate';
 import proj4 from 'proj4';
 
 export const BASE_URL = 'https://scil-data.sdsc.edu/data/nasa-werk';
@@ -33,6 +34,8 @@ proj4.defs('EPSG:3310', '+proj=aea +lat_1=34 +lat_2=40.5 +lat_0=0 +lon_0=-120 +x
 const geographicToNative = proj4('EPSG:4326', 'EPSG:3310');
 const geographicToMercator = proj4('EPSG:4326', 'EPSG:3857');
 const mercatorToNative = proj4('EPSG:3857', 'EPSG:3310');
+const openSource = (code, signal) => fromUrl(sourceUrl(code),
+  { allowFullFile: false, blockSize: 65536, cacheSize: 20 }, signal);
 
 export function sourceUrl(code) {
   if (!LAYERS.some((layer) => layer.code === code)) throw new Error('Unknown layer.');
@@ -73,7 +76,7 @@ export function maskChmFill(chmValues, dtmValues, dsmValues, dtmNodata = null, d
 }
 
 async function readAlignedSourceWindow(code, referenceImage, window, width, height, signal) {
-  const tiff = await fromUrl(sourceUrl(code), { allowFullFile: false, blockSize: 65536, cacheSize: 20 }, signal);
+  const tiff = await openSource(code, signal);
   try {
     const image = await tiff.getImage(0);
     const sameOrigin = image.getOrigin().every((value, index) => value === referenceImage.getOrigin()[index]);
@@ -150,11 +153,129 @@ export async function exportPreview(preview) {
   });
 }
 
+export const NATIVE_EXPORT_PIXELS = 1_000_000;
+export const NATIVE_EXPORT_TILES = 16;
+const NATIVE_TILE_SIZE = 512;
+
+export function validateNativeWindow([left, top, right, bottom], code) {
+  const pixels = (right - left) * (bottom - top);
+  const tilesAcross = (start, end) => Math.ceil(end / NATIVE_TILE_SIZE) - Math.floor(start / NATIVE_TILE_SIZE);
+  const tiles = tilesAcross(left, right) * tilesAcross(top, bottom);
+  if (pixels > NATIVE_EXPORT_PIXELS || tiles > NATIVE_EXPORT_TILES) {
+    throw new Error(`This ${code} export needs ${pixels} pixels across ${tiles} source tiles. Select a smaller area.`);
+  }
+}
+
+async function readNativeWindow(code, bounds, signal, { reference, optional = false } = {}) {
+  const tiff = await openSource(code, signal);
+  try {
+    const image = await tiff.getImage(0);
+    const directory = image.fileDirectory;
+    const keys = image.getGeoKeys();
+    const year = code === 'campaign_year';
+    const tiepoint = directory.getValue('ModelTiepoint');
+    const scale = directory.getValue('ModelPixelScale');
+    const unsupported = () => new Error(`Native export does not support this ${code} source format. Download the resampled preview instead.`);
+    if (keys?.ProjectedCSTypeGeoKey !== 3310 || keys.GTRasterTypeGeoKey !== 1
+        || directory.hasTag('ModelTransformation') || !tiepoint || tiepoint.length !== 6
+        || tiepoint.slice(0, 3).some((value) => value !== 0) || tiepoint.slice(3).some((value) => !Number.isFinite(value))
+        || !scale || scale[0] !== 30 || scale[1] !== 30 || scale[2] !== 0
+        || !image.isTiled || image.getTileWidth() !== NATIVE_TILE_SIZE || image.getTileHeight() !== NATIVE_TILE_SIZE
+        || directory.getValue('PhotometricInterpretation') !== 1
+        || image.getSamplesPerPixel() !== 1 || image.getBitsPerSample() !== (year ? 16 : 32)
+        || image.getSampleFormat() !== (year ? 2 : 3)) throw unsupported();
+    const nodata = image.getGDALNoData();
+    if (year && nodata !== 0) throw unsupported();
+    // The checked sources use nodata values, not internal TIFF mask images.
+    for (let index = 0; index < await tiff.getImageCount(); index += 1) {
+      const { fileDirectory } = await tiff.getImage(index);
+      if (fileDirectory.hasTag('SubIFDs') || (fileDirectory.getValue('NewSubfileType') & 4)) throw unsupported();
+    }
+    const origin = image.getOrigin();
+    const grid = [...origin, image.getWidth(), image.getHeight()];
+    if (reference && !grid.every((value, index) => value === reference.grid[index])) {
+      throw new Error(`Cannot validate canopy fill: the ${code.toUpperCase()} source grid does not match CHM.`);
+    }
+    const window = imageWindow(image, bounds);
+    const [left, top, right, bottom] = window;
+    const width = right - left;
+    const height = bottom - top;
+    if (width <= 0 || height <= 0) {
+      if (optional) return null;
+      throw new Error('The area does not overlap this raster. Select a different area.');
+    }
+    validateNativeWindow(window, code);
+    const values = await image.readRasters({ window, samples: [0], interleave: true, signal });
+    return { values, width, height, grid, origin: [origin[0] + left * 30, origin[1] - top * 30, origin[2]], nodata };
+  } finally {
+    await tiff.close();
+  }
+}
+
+const nativeFilename = (code) => `werk_30m_${code}_native.tif`;
+export function writeNative(code, raster, acquisitionYear) {
+  const layer = LAYERS.find((item) => item.code === code);
+  const { values, width, height, origin, nodata } = raster;
+  const fill = code === 'chm' ? NaN : nodata ?? -9999;
+  const knownTerrainFill = ['dtm', 'dsm', 'chm'].includes(code);
+  for (let index = 0; index < values.length; index += 1) {
+    const value = values[index];
+    if (!Number.isFinite(value) || value === nodata
+        || (knownTerrainFill && isMissingSourceValue(value, nodata))) values[index] = fill;
+  }
+  // The GeoTIFF writer accepts unsigned 16-bit input but cannot encode Int16Array.
+  const encoded = values instanceof Int16Array ? new Uint16Array(values.buffer, values.byteOffset, values.length) : values;
+  const description = JSON.stringify({
+    code, units: layer.units, source: sourceUrl(code), retrieved_at: new Date().toISOString(),
+    processing: 'Native window; no resampling. Only missing values are normalized.',
+    source_nodata: Number.isNaN(nodata) ? 'nan' : nodata,
+    fill_mask: knownTerrainFill ? '-9999 +/- 0.05' : null,
+    chm_validity_sources: code === 'chm' ? ['dtm', 'dsm'] : [],
+    acquisition_year: acquisitionYear,
+  });
+  // geotiff.js 3.0.5 reserves only 1,000 bytes for the header, including tags.
+  if (description.length > 650) throw new Error('Native export metadata is too large to write safely.');
+  return new Uint8Array(writeArrayBuffer(encoded, {
+    width, height, ModelPixelScale: [30, 30, 0], ModelTiepoint: [0, 0, 0, ...origin],
+    GTModelTypeGeoKey: 1, GTRasterTypeGeoKey: 1, ProjectedCSTypeGeoKey: 3310,
+    SampleFormat: [encoded === values ? 3 : 2],
+    GDAL_NODATA: Number.isNaN(fill) ? 'nan' : String(fill),
+    ImageDescription: description,
+  }));
+}
+
+export async function exportNative({ code, bounds, signal, onProgress = () => {} }) {
+  validateBounds(bounds);
+  sourceUrl(code);
+  const extent = projectedBounds(bounds);
+  onProgress('Reading native 30 m pixels');
+  const raster = await readNativeWindow(code, extent, signal);
+  if (code === 'chm') {
+    onProgress('Checking canopy source validity');
+    const dtm = await readNativeWindow('dtm', extent, signal, { reference: raster });
+    const dsm = await readNativeWindow('dsm', extent, signal, { reference: raster });
+    raster.values = maskChmFill(raster.values, dtm.values, dsm.values, dtm.nodata, dsm.nodata);
+  }
+  const yearContext = { meaning: 'Lidar acquisition provenance, not a time series' };
+  if (code === 'campaign_year') {
+    return { bytes: writeNative(code, raster, yearContext), filename: nativeFilename(code) };
+  }
+  onProgress('Reading acquisition year');
+  const year = await readNativeWindow('campaign_year', extent, signal, { optional: true });
+  const files = { [nativeFilename(code)]: writeNative(code, raster, {
+    ...yearContext, file: year ? nativeFilename('campaign_year') : null,
+    note: year ? 'Check grid bounds before combining.'
+      : 'Area does not overlap the acquisition-year raster.',
+  }) };
+  if (year) files[nativeFilename('campaign_year')] = writeNative('campaign_year', year, yearContext);
+  return { bytes: zipSync(files, { level: 0 }), filename: `werk_30m_${code}_native.zip` };
+}
+
 export async function readPreview({ code, bounds, edge = 768, signal, nativeBudget = 12_000_000, onProgress = () => {} }) {
   validateBounds(bounds);
   if (![256, 512, 768, 1024].includes(edge)) throw new Error('Unsupported preview size.');
   onProgress('Reading raster metadata');
-  const tiff = await fromUrl(sourceUrl(code), { allowFullFile: false, blockSize: 65536, cacheSize: 20 }, signal);
+  const tiff = await openSource(code, signal);
   try {
     let image = await tiff.getImage(0);
     const referenceImage = image;

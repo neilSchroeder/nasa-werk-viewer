@@ -54,10 +54,11 @@ Record product and code, resolution, geography, campaign-year context, units,
 masking rules, resampling, and source provenance. State whether statistics
 come from native source cells or a preview.
 
-The current browser export is a nearest-neighbor-resampled display preview in
-EPSG:3857, not a native 30 m analytical extract. Its point-click values and
-summary metrics refer to preview pixels. Use the native raster and a
-documented spatial workflow for analysis-grade results.
+The browser offers two downloads. The resampled preview is in EPSG:3857.
+Point-click values and summary metrics refer to preview pixels. The native
+30 m export preserves the source grid in EPSG:3310 and includes a separate
+acquisition-year raster where available. Check the grids and masks before
+combining those files.
 
 Do not claim direct carbon, species, individual-tree condition, validated
 canopy area, engineering-grade elevation, or parcel-scale hazard conclusions

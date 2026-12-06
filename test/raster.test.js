@@ -1,7 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { fromArrayBuffer } from 'geotiff';
-import { cleanValue, exportPreview, LAYERS, maskChmFill, projectedBounds, sourceUrl, statistics, validateBounds } from '../src/raster.js';
+import { cleanValue, exportNative, exportPreview, LAYERS, maskChmFill, projectedBounds, sourceUrl, statistics,
+  validateBounds, validateNativeWindow, writeNative } from '../src/raster.js';
 
 test('all 22 products have verified unit labels', () => {
   assert.equal(LAYERS.length, 22);
@@ -81,4 +82,37 @@ test('GeoTIFF export retains float values, nodata, projection and processing pro
   assert.match(metadata.chm_source_validity_mask, /aligned DTM or DSM/);
   assert.deepEqual(metadata.chm_validity_sources, ['dtm', 'dsm']);
   assert.ok(Number.isNaN(image.getGDALNoData()));
+});
+test('native export bounds both output pixels and source tiles before decoding', async () => {
+  validateNativeWindow([0, 0, 1000, 1000], 'dtm');
+  assert.throws(() => validateNativeWindow([0, 0, 1001, 1000], 'dtm'), /1001000 pixels.*smaller area/);
+  validateNativeWindow([511, 0, 8192, 1], 'dtm');
+  assert.throws(() => validateNativeWindow([511, 0, 8193, 1], 'dtm'), /17 source tiles.*smaller area/);
+  await assert.rejects(exportNative({ code: 'dtm', bounds: [-123, 37, -124, 38] }), /ordered bounds/);
+  await assert.rejects(exportNative({ code: 'unknown', bounds: [-124, 37, -123, 38] }), /Unknown layer/);
+});
+test('native CHM GeoTIFF preserves its transform, signed values, mask and acquisition-year reference', async () => {
+  const raster = { values: new Float32Array([0, -2.5, NaN, -9999.02]), width: 2, height: 2,
+    origin: [-1320, -690, 0], nodata: null };
+  const acquisitionYear = { meaning: 'Lidar acquisition provenance, not a time series',
+    file: 'werk_30m_campaign_year_native.tif', note: 'Check grid bounds before combining.' };
+  const image = await (await fromArrayBuffer(writeNative('chm', raster, acquisitionYear).buffer)).getImage();
+  assert.equal(image.getGeoKeys().ProjectedCSTypeGeoKey, 3310);
+  assert.deepEqual(image.getOrigin(), raster.origin);
+  assert.deepEqual(image.getResolution(), [30, -30, 0]);
+  assert.ok(Number.isNaN(image.getGDALNoData()));
+  assert.deepEqual(Array.from(await image.readRasters({ interleave: true })), [0, -2.5, NaN, NaN]);
+  const description = JSON.parse(image.fileDirectory.getValue('ImageDescription').replace(/\0+$/, ''));
+  assert.equal(description.source, sourceUrl('chm'));
+  assert.deepEqual(description.chm_validity_sources, ['dtm', 'dsm']);
+  assert.deepEqual(description.acquisition_year, acquisitionYear);
+});
+test('native campaign-year GeoTIFF retains signed 16-bit samples and source nodata', async () => {
+  const values = new Int16Array([2022, 0, -1]);
+  const bytes = writeNative('campaign_year', { values, width: 3, height: 1, origin: [30, -90, 0], nodata: 0 });
+  const image = await (await fromArrayBuffer(bytes.buffer)).getImage();
+  assert.equal(image.getGDALNoData(), 0);
+  const result = await image.readRasters({ interleave: true });
+  assert.ok(result instanceof Int16Array);
+  assert.deepEqual(Array.from(result), Array.from(values));
 });

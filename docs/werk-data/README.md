@@ -44,8 +44,9 @@ outliers and TIN-interpolation artifacts in DTM areas with sparse or missing
 returns, especially around water.
 
 This repository's browser renders remote statewide 30 m rasters as
-resampled EPSG:3857 previews. Its values, point samples, and statistics refer
-to preview pixels. They are not native-resolution analysis results. For CHM,
+resampled EPSG:3857 previews. Map values, point samples, and statistics refer
+to preview pixels. Use the separate native 30 m export to get source-grid
+pixels for a small area. For CHM,
 the browser also reads aligned DTM and DSM windows and masks values where
 either source is nodata or fill. This catches the documented fill-derived
 false-zero case while preserving valid zero-height cells. See [quality and
